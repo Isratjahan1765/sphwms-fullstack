@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>JSDoc: Source: TransportCost.jsx</title>
+
+    <script src="scripts/prettify/prettify.js"> </script>
+    <script src="scripts/prettify/lang-css.js"> </script>
+    <!--[if lt IE 9]>
+      <script src="//html5shiv.googlecode.com/svn/trunk/html5.js"></script>
+    <![endif]-->
+    <link type="text/css" rel="stylesheet" href="styles/prettify-tomorrow.css">
+    <link type="text/css" rel="stylesheet" href="styles/jsdoc-default.css">
+</head>
+
+<body>
+
+<div id="main">
+
+    <h1 class="page-title">Source: TransportCost.jsx</h1>
+
+    
+
+
+
+    
+    <section>
+        <article>
+            <pre class="prettyprint source linenums"><code>/**
+ * Transport Cost page: a monthly cost chart and a searchable, paginated
+ * table of trip costs with add, edit, delete and export actions.
+ * @module pages/TransportCost
+ */
+
+import React, { useState, useEffect } from 'react';
+import Modal from '../components/Modal';
+import { tripCostApi } from '../api/endpoints';
+
+const PAGE_SIZE = 5;
+const BAR_COLORS = ['#bddcf7', '#5b9fe0', '#1f5ea8', '#3bb3d6', '#f0b27a', '#bddcf7'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * Formats a number as an amount in Bangladeshi Taka.
+ * @param {number} n - The amount to format.
+ * @returns {string} The formatted amount, for example "Tk 3,200".
+ * @example
+ * money(3200); // "Tk 3,200"
+ */
+const money = (n) => `Tk ${Number(n || 0).toLocaleString('en-US')}`;
+
+/**
+ * Converts a date into a short day and month label.
+ * @param {string} d - The date, for example "2026-11-15".
+ * @returns {string} The short label, for example "15 Nov", or "-" when empty.
+ */
+const fmtDate = (d) => {
+  if (!d) return '-';
+  const dt = new Date(d);
+  if (isNaN(dt)) return String(d);
+  return `${String(dt.getDate()).padStart(2, '0')} ${MONTHS[dt.getMonth()]}`;
+};
+
+const mapRow = (c) => {
+  const fuel = Number(c.fuelCost || 0);
+  const driverCost = Number(c.driverCost || 0);
+  const other = Number(c.otherCost || 0);
+  return {
+    id: c.tripCostId,
+    tripId: c.tripId,
+    trip: c.tripNo || '',
+    date: c.tripDate,
+    driver: c.driverName || '',
+    route: `${c.origin || 'Warehouse'} – ${c.destination || 'Destination'}`,
+    fuel,
+    driverCost,
+    other,
+    total: Number(c.totalCost ?? fuel + driverCost + other),
+    note: c.note || '',
+  };
+};
+
+// Backend plain array dile array, { content | items | data, totalElements } dile server paging
+const readList = (res) => {
+  if (Array.isArray(res)) return { list: res, total: res.length, server: false };
+  const list = res?.content ?? res?.items ?? res?.data ?? [];
+  return { list, total: res?.totalElements ?? res?.total ?? list.length, server: true };
+};
+
+// y-axis-er jonno sundor step (1, 2, 5 x 10^k)
+/**
+ * Picks a readable step size (1, 2 or 5 x 10^k) for the chart's y-axis.
+ * @param {number} max - The largest monthly cost in the data.
+ * @returns {number} The distance between two grid lines.
+ */
+const niceStep = (max) => {
+  const raw = max / 4;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  const n = raw / pow;
+  const f = n &lt;= 1 ? 1 : n &lt;= 2 ? 2 : n &lt;= 5 ? 5 : 10;
+  return f * pow;
+};
+
+const fmtTick = (v) => (v >= 1000 ? `${v / 1000}K` : String(v));
+
+const emptyForm = { tripId: '', fuelCost: '', driverCost: '', otherCost: '0', note: '' };
+
+/**
+ * Transport Cost page component.
+ * Loads monthly totals and trip costs from the trip cost API and listens
+ * for the "open-add-trip-cost" window event sent by the header button.
+ * @component
+ * @returns {JSX.Element} The rendered page.
+ */
+export default function TransportCost() {
+  const [monthly, setMonthly] = useState([]);
+  const [rows, setRows] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  const [searchInput, setSearchInput] = useState('');
+  const [q, setQ] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+  const [availableTrips, setAvailableTrips] = useState([]);
+  const [showAdd, setShowAdd] = useState(false);
+  const [form, setForm] = useState(emptyForm);
+  const [editing, setEditing] = useState(null);
+  const [editForm, setEditForm] = useState(emptyForm);
+
+  const reload = () => setReloadKey((k) => k + 1);
+
+  // search debounce
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setQ(searchInput.trim());
+      setPage(0);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
+  // Header-er "+ Add Trip Cost" button ei event pathabe
+  useEffect(() => {
+    const open = () => setShowAdd(true);
+    window.addEventListener('open-add-trip-cost', open);
+    return () => window.removeEventListener('open-add-trip-cost', open);
+  }, []);
+
+  // chart + available trips
+  useEffect(() => {
+    tripCostApi.getMonthly()
+      .then((data) => setMonthly((data || []).map((d) => ({ month: d.month, cost: Number(d.total) }))))
+      .catch(() => setMonthly([]));
+    tripCostApi.getAvailableTrips()
+      .then((data) => {
+        setAvailableTrips(data || []);
+        if (data &amp;&amp; data[0]) setForm((f) => (f.tripId ? f : { ...f, tripId: data[0].tripId }));
+      })
+      .catch(() => setAvailableTrips([]));
+  }, [reloadKey]);
+
+  // table list
+  useEffect(() => {
+    let cancelled = false;
+    tripCostApi.getAll({ q: q || undefined, page, size: PAGE_SIZE })
+      .then((res) => {
+        if (cancelled) return;
+        const { list, total: t, server } = readList(res);
+        const mapped = list.map(mapRow);
+        if (server) {
+          setRows(mapped);
+          setTotal(t);
+        } else {
+          const needle = q.toLowerCase();
+          const filtered = needle
+            ? mapped.filter((r) => r.trip.toLowerCase().includes(needle) || r.driver.toLowerCase().includes(needle))
+            : mapped;
+          setTotal(filtered.length);
+          setRows(filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) { setRows([]); setTotal(0); }
+      });
+    return () => { cancelled = true; };
+  }, [q, page, reloadKey]);
+
+  // ---- actions ----
+  const handleAdd = async (e) => {
+    e.preventDefault();
+    if (!form.tripId) { alert('Please select a trip.'); return; }
+    try {
+      await tripCostApi.create({
+        tripId: Number(form.tripId),
+        fuelCost: Number(form.fuelCost),
+        driverCost: Number(form.driverCost),
+        otherCost: Number(form.otherCost || 0),
+        note: form.note,
+      });
+      setShowAdd(false);
+      setForm({ ...emptyForm, tripId: '' });
+      setPage(0);
+      reload();
+    } catch (err) {
+      alert(err.message || 'Failed to add trip cost');
+    }
+  };
+
+  const openEdit = (r) => {
+    setEditing(r);
+    setEditForm({ tripId: r.tripId, fuelCost: r.fuel, driverCost: r.driverCost, otherCost: r.other, note: r.note });
+  };
+
+  const handleEdit = async (e) => {
+    e.preventDefault();
+    try {
+      await tripCostApi.update(editing.id, {
+        tripId: editing.tripId,
+        fuelCost: Number(editForm.fuelCost),
+        driverCost: Number(editForm.driverCost),
+        otherCost: Number(editForm.otherCost || 0),
+        note: editForm.note,
+      });
+      setEditing(null);
+      reload();
+    } catch (err) {
+      alert(err.message || 'Failed to update trip cost');
+    }
+  };
+
+  const handleDelete = async (r) => {
+    if (!window.confirm(`Delete cost for trip ${r.trip}?`)) return;
+    try {
+      await tripCostApi.remove(r.id);
+      if (rows.length === 1 &amp;&amp; page > 0) setPage(page - 1);
+      reload();
+    } catch (err) {
+      alert(err.message || 'Failed to delete trip cost');
+    }
+  };
+
+  /**
+   * Exports the trip costs to a CSV file that opens in Excel.
+   * It loads every row that matches the current search, builds the CSV text
+   * and starts a browser download named "trip-costs.csv".
+   * @function handleExport
+   * @async
+   * @memberof module:pages/TransportCost
+   * @returns {Promise&lt;void>} Resolves when the download has started.
+   */
+  const handleExport = async () => {
+    try {
+      const res = await tripCostApi.getAll({ q: q || undefined, page: 0, size: 100000 });
+      const all = readList(res).list.map(mapRow);
+      const head = ['Trip', 'Date', 'Driver', 'Route', 'Fuel', 'Driver Cost', 'Other', 'Total'];
+      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const lines = [head.map(esc).join(',')].concat(
+        all.map((r) => [r.trip, r.date, r.driver, r.route, r.fuel, r.driverCost, r.other, r.total].map(esc).join(','))
+      );
+      const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'trip-costs.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(err.message || 'Export failed');
+    }
+  };
+
+  // ---- chart ----
+  const maxCost = Math.max(...monthly.map((m) => m.cost), 1);
+  const step = niceStep(maxCost);
+  const niceMax = Math.ceil(maxCost / step) * step;
+  const ticks = [];
+  for (let v = 0; v &lt;= niceMax + 0.0001; v += step) ticks.push(v);
+
+  // ---- pagination ----
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const winStart = Math.max(0, Math.min(page - 1, pageCount - 4));
+  const pageNums = Array.from({ length: Math.min(4, pageCount) }, (_, i) => winStart + i);
+  const from = total === 0 ? 0 : page * PAGE_SIZE + 1;
+  const to = Math.min((page + 1) * PAGE_SIZE, total);
+
+  const costFields = (f, setF) => (
+    &lt;>
+      &lt;div className="form-group">
+        &lt;label>Fuel Cost (Tk)&lt;/label>
+        &lt;input required type="number" value={f.fuelCost} onChange={(e) => setF({ ...f, fuelCost: e.target.value })} placeholder="e.g. 3500" />
+      &lt;/div>
+      &lt;div className="form-group">
+        &lt;label>Driver Cost / Allowance (Tk)&lt;/label>
+        &lt;input required type="number" value={f.driverCost} onChange={(e) => setF({ ...f, driverCost: e.target.value })} placeholder="e.g. 1200" />
+      &lt;/div>
+      &lt;div className="form-group">
+        &lt;label>Other / Toll Cost (Tk)&lt;/label>
+        &lt;input type="number" value={f.otherCost} onChange={(e) => setF({ ...f, otherCost: e.target.value })} placeholder="e.g. 400" />
+      &lt;/div>
+      &lt;div className="form-group">
+        &lt;label>Note&lt;/label>
+        &lt;input value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} placeholder="Optional trip notes..." />
+      &lt;/div>
+    &lt;/>
+  );
+
+  return (
+    &lt;div className="tc-page">
+      {/* Monthly chart */}
+      &lt;section className="tc-card">
+        &lt;h3 className="tc-card-title">Transport Cost by Month&lt;/h3>
+        &lt;div className="tc-chart">
+          &lt;div className="tc-plot">
+            {ticks.map((t) => (
+              &lt;div key={t} className="tc-grid" style={{ bottom: `${(t / niceMax) * 100}%` }}>
+                &lt;span className="tc-tick">{fmtTick(t)}&lt;/span>
+              &lt;/div>
+            ))}
+            &lt;div className="tc-cols" style={{ gridTemplateColumns: `repeat(${Math.max(monthly.length, 1)}, 1fr)` }}>
+              {monthly.map((m, i) => {
+                const pct = (m.cost / niceMax) * 100;
+                return (
+                  &lt;div className="tc-col" key={m.month}>
+                    &lt;span className="tc-val" style={{ bottom: `calc(${pct}% + 8px)` }}>
+                      Tk {(m.cost / 1000).toFixed(1)}K
+                    &lt;/span>
+                    &lt;div className="tc-bar" style={{ height: `${pct}%`, background: BAR_COLORS[i % BAR_COLORS.length] }} />
+                  &lt;/div>
+                );
+              })}
+            &lt;/div>
+          &lt;/div>
+          &lt;div className="tc-months" style={{ gridTemplateColumns: `repeat(${Math.max(monthly.length, 1)}, 1fr)` }}>
+            {monthly.map((m) => &lt;span key={m.month}>{m.month}&lt;/span>)}
+          &lt;/div>
+        &lt;/div>
+      &lt;/section>
+
+      {/* Trip costs table */}
+      &lt;section className="tc-card">
+        &lt;h3 className="tc-card-title">Trip Costs&lt;/h3>
+        &lt;div className="tc-toolbar">
+          &lt;label className="tc-search">
+            &lt;svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+              &lt;circle cx="11" cy="11" r="7" />&lt;path d="M20 20l-3.5-3.5" />
+            &lt;/svg>
+            &lt;input placeholder="Trip no. or driver" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} />
+          &lt;/label>
+          &lt;button className="tc-export" onClick={handleExport}>Export XLSX&lt;/button>
+        &lt;/div>
+
+        &lt;div className="tc-table-wrap">
+          &lt;table className="tc-table">
+            &lt;thead>
+              &lt;tr>
+                &lt;th>Trip&lt;/th>&lt;th>Date&lt;/th>&lt;th>Driver&lt;/th>&lt;th>Route&lt;/th>
+                &lt;th>Fuel&lt;/th>&lt;th>Driver Cost&lt;/th>&lt;th>Other&lt;/th>&lt;th>Total&lt;/th>&lt;th>Actions&lt;/th>
+              &lt;/tr>
+            &lt;/thead>
+            &lt;tbody>
+              {rows.length === 0 &amp;&amp; (
+                &lt;tr>&lt;td colSpan={9} className="tc-empty">No trip costs found.&lt;/td>&lt;/tr>
+              )}
+              {rows.map((r) => (
+                &lt;tr key={r.id ?? r.trip}>
+                  &lt;td>{r.trip}&lt;/td>
+                  &lt;td>{fmtDate(r.date)}&lt;/td>
+                  &lt;td>{r.driver}&lt;/td>
+                  &lt;td>{r.route}&lt;/td>
+                  &lt;td>{money(r.fuel)}&lt;/td>
+                  &lt;td>{money(r.driverCost)}&lt;/td>
+                  &lt;td>{money(r.other)}&lt;/td>
+                  &lt;td>&lt;strong>{money(r.total)}&lt;/strong>&lt;/td>
+                  &lt;td>
+                    &lt;div className="tc-actions">
+                      &lt;button className="tc-icon tc-edit" title="Edit" onClick={() => openEdit(r)}>
+                        &lt;svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          &lt;path d="M12 20h9" />&lt;path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4 12.5-12.5z" />
+                        &lt;/svg>
+                      &lt;/button>
+                      &lt;button className="tc-icon tc-del" title="Delete" onClick={() => handleDelete(r)}>
+                        &lt;svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          &lt;path d="M3 6h18" />&lt;path d="M8 6V4h8v2" />&lt;path d="M19 6l-1 14H6L5 6" />&lt;path d="M10 11v6M14 11v6" />
+                        &lt;/svg>
+                      &lt;/button>
+                    &lt;/div>
+                  &lt;/td>
+                &lt;/tr>
+              ))}
+            &lt;/tbody>
+          &lt;/table>
+        &lt;/div>
+
+        &lt;div className="tc-footer">
+          &lt;span className="tc-showing">Showing {from}–{to} of {total}&lt;/span>
+          &lt;div className="tc-pager">
+            &lt;button className="tc-pg" disabled={page === 0} onClick={() => setPage(page - 1)}>‹&lt;/button>
+            {pageNums.map((p) => (
+              &lt;button key={p} className={`tc-pg${p === page ? ' active' : ''}`} onClick={() => setPage(p)}>{p + 1}&lt;/button>
+            ))}
+            &lt;button className="tc-pg" disabled={page >= pageCount - 1} onClick={() => setPage(page + 1)}>›&lt;/button>
+          &lt;/div>
+        &lt;/div>
+      &lt;/section>
+
+      {/* Add modal */}
+      {showAdd &amp;&amp; (
+        &lt;Modal title="Record Trip Cost" onClose={() => setShowAdd(false)}>
+          &lt;form onSubmit={handleAdd}>
+            &lt;div className="form-group">
+              &lt;label>Select Delivered Trip&lt;/label>
+              {availableTrips.length > 0 ? (
+                &lt;select value={form.tripId} onChange={(e) => setForm({ ...form, tripId: e.target.value })}>
+                  {availableTrips.map((t) => (
+                    &lt;option key={t.tripId} value={t.tripId}>{t.tripNo} - {t.driverName} ({t.origin} → {t.destination})&lt;/option>
+                  ))}
+                &lt;/select>
+              ) : (
+                &lt;input required type="number" value={form.tripId} onChange={(e) => setForm({ ...form, tripId: e.target.value })} placeholder="Enter Trip ID (e.g. 1)" />
+              )}
+            &lt;/div>
+            {costFields(form, setForm)}
+            &lt;div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 20 }}>
+              &lt;button type="button" className="btn btn-secondary" onClick={() => setShowAdd(false)}>Cancel&lt;/button>
+              &lt;button type="submit" className="btn btn-primary">Save Cost&lt;/button>
+            &lt;/div>
+          &lt;/form>
+        &lt;/Modal>
+      )}
+
+      {/* Edit modal */}
+      {editing &amp;&amp; (
+        &lt;Modal title={`Edit Trip Cost — ${editing.trip}`} onClose={() => setEditing(null)}>
+          &lt;form onSubmit={handleEdit}>
+            {costFields(editForm, setEditForm)}
+            &lt;div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 20 }}>
+              &lt;button type="button" className="btn btn-secondary" onClick={() => setEditing(null)}>Cancel&lt;/button>
+              &lt;button type="submit" className="btn btn-primary">Save Changes&lt;/button>
+            &lt;/div>
+          &lt;/form>
+        &lt;/Modal>
+      )}
+    &lt;/div>
+  );
+}</code></pre>
+        </article>
+    </section>
+
+
+
+
+</div>
+
+<nav>
+    <h2><a href="index.html">Home</a></h2><h3>Modules</h3><ul><li><a href="module-pages_TransportCost.html">pages/TransportCost</a></li></ul>
+</nav>
+
+<br class="clear">
+
+<footer>
+    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 4.0.5</a> on Sat Nov 28 2026 16:20:20 GMT+0600 (Bangladesh Standard Time)
+</footer>
+
+<script> prettyPrint(); </script>
+<script src="scripts/linenumber.js"> </script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+target/
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+*.log
+*.bak*
+log.txt
+cp.txt
+*.bak*
+log.txt
+cp.txt
